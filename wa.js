@@ -173,9 +173,9 @@ export function getWAStatus() {
     }
 }
 
-export async function getLatestQRAsTerminal() {
+export async function getLatestQRAsPNG() {
     if(!latestQR) return null
-    return await QRCode.toString(latestQR, {type: 'terminal'})
+    return QRCode.toBuffer(latestQR, { type: 'png' })
 }
 
 let saveCredsFn = null;

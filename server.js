@@ -6,7 +6,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 import express from 'express'
 import multer from 'multer'
-import { beginPairing, bindWAHandlers, fetchOlderHistory, getLatestQRAsTerminal, getMediaMessage, getSocket, getWAStatus, reloadWA, sendAvailable, sendText, sendTyping, startWA, unpairWA  } from './wa.js'
+import { beginPairing, bindWAHandlers, fetchOlderHistory, getLatestQRAsPNG, getMediaMessage, getSocket, getWAStatus, reloadWA, sendAvailable, sendText, sendTyping, startWA, unpairWA  } from './wa.js'
 import path from "path"
 import {
   downloadMediaMessage,
@@ -51,10 +51,18 @@ app.get('/wa/status', async (req, res) => {
     res.json(getWAStatus())
 })
 
-app.get('/wa/qr', async (req,res) => {
-    const qr = await getLatestQRAsTerminal()
-    if(!qr) return res.status(404).json({ok: false, message: 'No QR available (maybe already connected)' })
-    res.type('text/plain').send(qr)
+app.get('/wa/qr', requireBearer, async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+        await ensureWASocket()
+        const qr = await getLatestQRAsPNG()
+        if (!qr) {
+            return res.status(404).json({ ok: false, message: 'No QR available (maybe already connected)' })
+        }
+        res.type('image/png').send(qr)
+    } catch (error) {
+        res.status(500).json({ ok: false, error: error?.message })
+    }
 })
 
 app.post("/wa/pair", requireBearer, async (req, res) => {
