@@ -85,11 +85,19 @@ export async function useRedisAuthState(sessionId) {
 }
 
 export async function deleteRedisSession(sessionId) {
-  const prefix = `wa:${sessionId}:`;
+  const pattern = `wa:${sessionId}:keys:*`
+  let cursor = '0'
 
-  const keys = await redis.keys(`${prefix}*`);
+  do {
+    const [nextCursor, keys] = await redis.scan(
+      cursor, 'MATCH', pattern, 'COUNT', 500
+    )
+    cursor = nextCursor
 
-  if (keys.length > 0) {
-    await redis.del(...keys);
-  }
+    for (let offset = 0; offset < keys.length; offset += 500) {
+      await redis.del(...keys.slice(offset, offset + 500))
+    }
+  } while (cursor !== '0')
+
+  await redis.del(kCreds(sessionId))
 }
