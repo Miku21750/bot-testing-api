@@ -6,7 +6,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 import express from 'express'
 import multer from 'multer'
-import { beginPairing, bindWAHandlers, fetchOlderHistory, getLatestQRAsTerminal, getMediaMessage, getSocket, getWAStatus, reloadWA, requestPairingCode, sendAvailable, sendText, sendTyping, startWA, unpairWA  } from './wa.js'
+import { beginPairing, bindWAHandlers, fetchOlderHistory, getLatestQRAsTerminal, getMediaMessage, getSocket, getWAStatus, reloadWA, sendAvailable, sendText, sendTyping, startWA, unpairWA  } from './wa.js'
 import path from "path"
 import {
   downloadMediaMessage,
@@ -21,6 +21,25 @@ import { buildAIContext, listHistoryMessages } from './helpers/history-store.js'
 
 const app = express()
 const upload = multer()
+let socketStartPromise
+
+function ensureWASocket() {
+    if (socketStartPromise) return socketStartPromise
+
+    const { connectionState, hasSocket } = getWAStatus()
+    if (connectionState === "close") {
+        socketStartPromise = reloadWA({ force: true }, bindWAHandlers)
+    } else if (!hasSocket) {
+        socketStartPromise = startWA()
+    } else {
+        return
+    }
+
+    socketStartPromise = socketStartPromise.finally(() => {
+        socketStartPromise = undefined
+    })
+    return socketStartPromise
+}
 
 app.use(express.json({limit: '2mb'}))
 
@@ -38,19 +57,21 @@ app.get('/wa/qr', async (req,res) => {
     res.type('text/plain').send(qr)
 })
 
-app.post("/wa/pair", async (req, res) => {
+app.post("/wa/pair", requireBearer, async (req, res) => {
+  const input = req.body?.phone
+  const phone = typeof input === "string" ? input.trim().replace(/^\+/, "") : ""
+  if (!/^[1-9]\d{1,14}$/.test(phone)) {
+    return res.status(400).json({ ok: false, error: "phone must be an international number in E.164 format" })
+  }
+
   try {
-    const { phone } = req.body
-    if (!phone) return res.status(400).json({ ok: false, error: "phone required" })
-
-    if (!getSocket()) {
-      await startWA(process.env.WA_SESSION_ID || "main", bindWAHandlers, { usePairingCode: true })
-    }
-
+    await ensureWASocket()
     const result = await beginPairing({ phoneNumberE164NoPlus: phone })
     res.json({ ok: true, ...result })
   } catch (e) {
-    res.status(500).json({ ok: false, error: e?.message })
+    const upstreamStatus = e?.output?.statusCode
+    const status = e?.statusCode === 409 || upstreamStatus === 409 ? 409 : 500
+    res.status(status).json({ ok: false, error: e?.message, upstreamStatus })
   }
 })
 
@@ -316,5 +337,9 @@ const PORT = process.env.PORT || 3333
 // console.log(process.env)
 app.listen(PORT, async () => {
     console.log(`API listening on http://localhost:${PORT}`)
-    await startWA()
+    try {
+        await ensureWASocket()
+    } catch (error) {
+        console.error("Failed to start WhatsApp socket", error)
+    }
 })

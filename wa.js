@@ -37,19 +37,8 @@ const __dirname = path.dirname(__filename)
 
 const mediaStore = new Map()    
 
-import readline from "readline"
 import pino from "pino"
 // import { buildLottieSticker } from "./helpers/lottie-builder.js"
-
-function question(promptText) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-  return new Promise((resolve) =>
-    rl.question(promptText, (ans) => {
-      rl.close()
-      resolve(ans)
-    })
-  )
-}
 
 function getWebhookUrls() {
   const isProd = process.env.NODE_ENV === 'production'
@@ -131,6 +120,7 @@ const logger = P({level: process.env.LOG_LEVEL || 'info'})
 let sock = null
 let latestQR = null
 let connectionState = 'idle'
+let lastDisconnectError
 
 function safeJson(err){
     return{
@@ -190,7 +180,7 @@ export async function getLatestQRAsTerminal() {
 
 let saveCredsFn = null;
 let sessionIdActive = null;
-let reloading = false;
+let reloadPromise
 let reconnectAttempts = 0;
 const RECONNECT_BACKOFF_MS = [0, 2000, 5000, 10000];
 
@@ -202,36 +192,56 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-let pairingInProgress = false
-let pairingMode = false
-let lastPairingCode = null
-let lastPairingCodeAt = 0
+const pairingAttempts = new WeakMap()
+const PAIRING_CODE_TIMEOUT_MS = 180_000
 
-export function setPairingMode(v) { pairingMode = v }
+export async function beginPairing({ phoneNumberE164NoPlus: phone }) {
+  let socket = sock
+  if (!socket) throw new Error("Socket not initialized")
 
-export async function beginPairing({ phoneNumberE164NoPlus, deviceName = "BOT" }) {
-  if (!sock) throw new Error("Socket not initialized")
-  if (sock.authState.creds.registered) return { alreadyPaired: true, code: null }
-
-  // ✅ If already in progress, return last code if still fresh
-  if (pairingInProgress) {
-    const fresh = Date.now() - lastPairingCodeAt < 60_000
-    return { alreadyPaired: false, code: fresh ? lastPairingCode : null, pending: true }
+  const previous = pairingAttempts.get(socket)
+  if (!socket.authState.creds.registered && previous?.expiresAt <= Date.now()) {
+    socket = await reloadWA({ force: true }, bindWAHandlers)
   }
 
-  pairingInProgress = true
-  pairingMode = true
+  if (socket.authState.creds.registered) return { alreadyPaired: true, code: null }
 
-  try {
-    const phone = phoneNumberE164NoPlus.replace(/^\+/, "").replace(/\s+/g, "")
-    const code = await sock.requestPairingCode(phone)
+  const existing = pairingAttempts.get(socket)
+  if (existing) {
+    if (existing.phone !== phone) {
+      throw Object.assign(new Error("Pairing is pending for another number"), {
+        statusCode: 409,
+      })
+    }
+    return existing.result
+  }
 
-    lastPairingCode = code
-    lastPairingCodeAt = Date.now()
+  const attempt = { phone, expiresAt: Infinity }
+  attempt.result = Promise.resolve().then(async () => {
+    if (socket !== sock || connectionState === "close") {
+      throw (socket === sock && lastDisconnectError) ||
+        new Error("Pairing socket closed. Retry /wa/pair.")
+    }
+    if (!latestQR) {
+      await socket.waitForConnectionUpdate(({ qr }) => Boolean(qr), 15_000)
+    }
+    if (socket !== sock || connectionState === "close") {
+      throw (socket === sock && lastDisconnectError) ||
+        new Error("Pairing socket closed. Retry /wa/pair.")
+    }
 
+    const expiresAt = Date.now() + PAIRING_CODE_TIMEOUT_MS
+    const code = await socket.requestPairingCode(phone)
+    attempt.expiresAt = expiresAt
     return { alreadyPaired: false, code, pending: false }
-  } finally {
-    setTimeout(() => { pairingInProgress = false }, 8000)
+  })
+
+  pairingAttempts.set(socket, attempt)
+  try {
+    return await attempt.result
+  } catch (error) {
+    pairingAttempts.delete(socket)
+    throw error
   }
 }
 
@@ -239,26 +249,33 @@ export function bindWAHandlers(sock) {
     onSockEvent(sock, "creds.update", async () => {
         try {
             await saveCredsFn?.();
-            if (sock?.authState?.creds?.registered) {
-                pairingMode = false
-            }
         } catch (e) {
             logger.warn({ err: safeJson(e) }, "Failed to save WA creds");
         }
     });
 
     onSockEvent(sock, "connection.update", async (update) => {
+        if (sock !== getSocket()) return
         const { connection, lastDisconnect, qr } = update;
 
-        if (qr) {
+        if (connection === "close") {
+            latestQR = null;
+            lastDisconnectError = lastDisconnect?.error
+        } else if (qr) {
             latestQR = qr;
             connectionState = "qr";
+        }
+        if (connection) connectionState = connection;
+        if (connection === "open") {
+            latestQR = null;
+            reconnectAttempts = 0;
+        }
+
+        if (qr && connection !== "close") {
             logger.info("QR Updated (scan from phone)");
             await postWebhook("connection.qr", { qr });
         }
-
         if (connection) {
-            connectionState = connection;
             logger.info({ connection }, "Connection state update");
             await postWebhook("connection.update", { connection });
         }
@@ -268,11 +285,6 @@ export function bindWAHandlers(sock) {
                 lastDisconnect?.error?.output?.statusCode ||
                 lastDisconnect?.error?.output?.payload?.statusCode
 
-            // ✅ if we are pairing, don’t hard reload loop
-            if (pairingMode) {
-                logger.warn({ statusCode }, "Closed during pairing; not forcing reload loop")
-                return
-            }
             if (!sock?.authState?.creds?.registered) {
                 logger.warn({ statusCode }, "Closed during registration; not forcing reload")
                 return
@@ -282,19 +294,15 @@ export function bindWAHandlers(sock) {
                 statusCode !== DisconnectReason.loggedOut &&
                 statusCode !== DisconnectReason.badSession
 
-            if (shouldReconnect) {
+            if (shouldReconnect && sock === getSocket()) {
                 const delayMs = getReconnectDelayMs()
                 reconnectAttempts += 1
                 if (delayMs > 0) await sleep(delayMs)
-                await reloadWA({ force: true }, bindWAHandlers)
+                if (sock === getSocket()) await reloadWA({ force: true }, bindWAHandlers)
             }
         }
 
         if (connection === "open") {
-            pairingMode = false
-            pairingInProgress = false
-            latestQR = null;
-            reconnectAttempts = 0;
             await postWebhook("connection.open", { ok: true });
         }
     });
@@ -396,12 +404,7 @@ export function bindWAHandlers(sock) {
 
 export async function startWA(
   sessionId = process.env.WA_SESSION_ID || "main",
-  bindHandlersFn = bindWAHandlers,
-  {
-    usePairingCode = true,
-    pairingDeviceName = process.env.WA_PAIR_DEVICE_NAME || "MIKU21MD",
-    phoneNumberE164NoPlus = process.env.WA_PHONE_NO_PLUS || null,
-  } = {}
+  bindHandlersFn = bindWAHandlers
 ) {
   sessionIdActive = sessionId
   const { state, saveCreds } = await useRedisAuthState(sessionId)
@@ -410,14 +413,14 @@ export async function startWA(
   const cachedKeys = makeCacheableSignalKeyStore(state.keys, logger)
 
   sock = makeWASocket({
-    printQRInTerminal: !usePairingCode,
+    printQRInTerminal: false,
     // browser: Browsers.macOS("Desktop"),
     syncFullHistory: process.env.WA_SYNC_FULL_HISTORY !== "false",
     shouldSyncHistoryMessage: () => process.env.WA_HISTORY_SYNC_ENABLED !== "false",
     getMessage: key => getMessageContent(sessionId, key),
     markOnlineOnConnect: true,
     connectTimeoutMs: 60000,
-    defaultQueryTimeoutMs: 0,
+    pairingCodeTimeoutMs: PAIRING_CODE_TIMEOUT_MS,
     keepAliveIntervalMs: 10000,
     generateHighQualityLinkPreview: true,
     patchMessageBeforeSending: (message) => {
@@ -455,58 +458,34 @@ export async function startWA(
     }
   })
 
-  // bind handlers
+  latestQR = null
+  connectionState = "idle"
+  lastDisconnectError = undefined
   if (typeof bindHandlersFn === "function") bindHandlersFn(sock)
-
-  // ✅ AUTO-PAIR if not registered
-  if (usePairingCode && !sock.authState.creds.registered) {
-    let phone = phoneNumberE164NoPlus
-
-    if (!phone) {
-      phone = (await question("Enter phone number (E.164 no plus, ex: 62812xxxx): ")).trim()
-    }
-
-    // Baileys expects E.164 WITHOUT "+"
-    phone = phone.replace(/^\+/, "").replace(/\s+/g, "")
-
-    console.log("WOI", phone)
-    const code = await sock.requestPairingCode(phone)
-    console.log("WOI", code)
-    logger.info({ phone }, "Pairing code generated. Enter this code in WhatsApp > Linked devices.")
-    console.log(`\nPAIRING CODE: ${code}\n`)
-  }
 
   return sock
 }
 
 export async function reloadWA({ force = false } = {}, bindHandlersFn = bindWAHandlers) {
+  if (reloadPromise) return reloadPromise
   if (!sessionIdActive) sessionIdActive = process.env.WA_SESSION_ID || "main"
-  if (reloading) return sock
-  reloading = true
 
   logger.warn({ force }, "Reloading WA socket")
 
+  const previous = sock
+  if (previous) {
+    detachAllListeners(previous)
+    if (force) hardCloseSocket(previous)
+    latestQR = null
+    connectionState = "close"
+    lastDisconnectError = undefined
+  }
+
+  reloadPromise = startWA(sessionIdActive, bindHandlersFn)
   try {
-    if (sock) {
-      // 1) detach known handlers (prevents duplicates)
-      detachAllListeners(sock)
-
-      // 2) close socket hard
-      if (force) {
-        hardCloseSocket(sock)
-      }
-
-      // ✅ 3) IMPORTANT: allow fresh socket creation
-      sock = null
-      latestQR = null
-      connectionState = "idle"
-    }
-
-    // 4) recreate
-    await startWA(sessionIdActive, bindHandlersFn, { usePairingCode: true })
-    return sock
+    return await reloadPromise
   } finally {
-    reloading = false
+    reloadPromise = undefined
   }
 }
 
@@ -685,14 +664,6 @@ export async function getProfilePictureURL(Jid) {
         }
     } catch {}
     return 'https://telegra.ph/file/a059a6a734ed202c879d3.jpg';
-}
-
-export async function requestPairingCode(phoneNumberE164NoPlus) {
-    if(!sock) throw new Error("Socket not initialized");
-    if(!phoneNumberE164NoPlus) throw new Error("Phone number is required");
-
-    const code = await sock.requestPairingCode(phoneNumberE164NoPlus)
-    return code   
 }
 
 export async function resendMedia(toJid, webMessageInfo, overrideCaption = null) {
