@@ -28,6 +28,12 @@ function ensureWASocket() {
 
     const { connectionState, hasSocket } = getWAStatus()
     if (connectionState === "close") {
+        logger.warn({
+            statusCode: lastDisconnectError?.output?.statusCode
+                ?? lastDisconnectError?.output?.payload?.statusCode,
+            reason: lastDisconnectError?.message,
+            registered: sock.authState?.creds?.registered,
+        }, "WhatsApp socket closed");
         socketStartPromise = reloadWA({ force: true }, bindWAHandlers)
     } else if (!hasSocket) {
         socketStartPromise = startWA()
