@@ -6,7 +6,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 import express from 'express'
 import multer from 'multer'
-import { beginPairing, bindWAHandlers, fetchOlderHistory, getLatestQRAsPNG, getMediaMessage, getSocket, getWAStatus, reloadWA, sendAvailable, sendText, sendTyping, startWA, unpairWA  } from './wa.js'
+import { beginPairing, ensureWASocket, fetchOlderHistory, getLatestQRAsPNG, getMediaMessage, getSocket, getWAStatus, sendAvailable, sendText, sendTyping, unpairWA  } from './wa.js'
 import path from "path"
 import {
   downloadMediaMessage,
@@ -21,32 +21,6 @@ import { buildAIContext, listHistoryMessages } from './helpers/history-store.js'
 
 const app = express()
 const upload = multer()
-let socketStartPromise
-
-function ensureWASocket() {
-    if (socketStartPromise) return socketStartPromise
-
-    const { connectionState, hasSocket } = getWAStatus()
-    if (connectionState === "close") {
-        logger.warn({
-            statusCode: lastDisconnectError?.output?.statusCode
-                ?? lastDisconnectError?.output?.payload?.statusCode,
-            reason: lastDisconnectError?.message,
-            registered: sock.authState?.creds?.registered,
-        }, "WhatsApp socket closed");
-        socketStartPromise = reloadWA({ force: true }, bindWAHandlers)
-    } else if (!hasSocket) {
-        socketStartPromise = startWA()
-    } else {
-        return
-    }
-
-    socketStartPromise = socketStartPromise.finally(() => {
-        socketStartPromise = undefined
-    })
-    return socketStartPromise
-}
-
 app.use(express.json({limit: '2mb'}))
 
 app.get('/health', (req, res) =>{

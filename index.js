@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason, useMultiFileAuthState } from "@whiskeysockets/baileys"
+import makeWASocket, { DisconnectReason, useMultiFileAuthState } from "baileys"
 import P from "pino"
 import QRCode from "qrcode"
 
@@ -6,7 +6,7 @@ async function start() {
     const { state, saveCreds } = await useMultiFileAuthState('./auth_demo')
     const sock = makeWASocket({
         auth: state,
-        logger: P({level: info}),
+        logger: P({level: 'info'}),
         getMessage: async (key) => undefined
     })
 

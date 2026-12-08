@@ -34,8 +34,3 @@ export function detachAllListeners(sock) {
 
   m.clear()
 }
-
-export function hardCloseSocket(sock) {
-  try { sock?.ws?.close() } catch {}
-  try { sock?.ev?.removeAllListeners?.() } catch {}
-}

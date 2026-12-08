@@ -5,7 +5,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 import Redis from "ioredis";
 
-import { BufferJSON, initAuthCreds } from "baileys";
+import { BufferJSON, initAuthCreds, proto } from "baileys";
 
 
 const redisurl = process.env.REDIS_URL + process.env.DB_REDIS_LEVEL
@@ -50,13 +50,18 @@ export async function useRedisAuthState(sessionId) {
 
             const out = {}
             ids.forEach((id, idx) => {
-                const val = results?.[idx]?.[1]
-                out[id] = val ? JSON.parse(val, BufferJSON.reviver) : undefined
+                const [error, raw] = results[idx]
+                if (error) throw error
+                if (raw == null) return
+                const value = JSON.parse(raw, BufferJSON.reviver)
+                out[id] = type === "app-state-sync-key"
+                    ? proto.Message.AppStateSyncKeyData.fromObject(value)
+                    : value
             });
             return out
         },
         set: async (data) => {
-            const pipeline = redis.pipeline()
+            const pipeline = redis.multi()
             for(const type in data){
                 for(const id in data[type]){
                     const value = data[type][id]
@@ -65,7 +70,8 @@ export async function useRedisAuthState(sessionId) {
                         else pipeline.del(key)
                 }
             }
-            await pipeline.exec()
+            const results = await pipeline.exec()
+            for (const [error] of results) if (error) throw error
         }
     }
 

@@ -1,5 +1,4 @@
-# Node LTS (Baileys butuh Node >= 18 recommended)
-FROM node:20-slim
+FROM node:24-bookworm-slim
 
 # optional tapi berguna (timezone, cert, dll)
 RUN apt-get update && apt-get install -y \
