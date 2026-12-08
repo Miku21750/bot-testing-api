@@ -1,12 +1,8 @@
-import baileys from '@whiskeysockets/baileys'
+import { useMultiFileAuthState } from 'baileys'
 
 import {
   useRedisAuthState,
 } from '../middleware/redis-auth.js'
-
-const {
-  useMultiFileAuthState,
-} = baileys
 
 const sessionId = process.argv[2] || 'main'
 const authDirectory = process.argv[3] || './baileys_auth'

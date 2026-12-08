@@ -15,15 +15,12 @@ import makeWASocket, {
   downloadMediaMessage,
   downloadContentFromMessage,
   makeCacheableSignalKeyStore,
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion,
-  Browsers,
-  proto
+  defaultReconnectPolicy
 } from "baileys" 
 import { extractMediaInfo } from "./helpers/wa-media-helpers.js"
 import { useRedisAuthState, deleteRedisSession } from "./middleware/redis-auth.js"
 import { downloadMessageMediaBuffer, storeMediaMessage } from "./helpers/media-store.js"
-import { detachAllListeners, hardCloseSocket, onSockEvent } from "./wa-connection.js"
+import { detachAllListeners, onSockEvent } from "./wa-connection.js"
 import {
   getMessageContent,
   getOldestStoredMessage,
@@ -169,7 +166,8 @@ export function getWAStatus() {
     return {
         connectionState,
         hasSocket: !!sock,
-        hasQR: !!latestQR
+        hasQR: !!latestQR,
+        lastDisconnectCode: lastDisconnectError?.output?.statusCode ?? null
     }
 }
 
@@ -178,19 +176,10 @@ export async function getLatestQRAsPNG() {
     return QRCode.toBuffer(latestQR, { type: 'png' })
 }
 
-let saveCredsFn = null;
-let sessionIdActive = null;
-let reloadPromise
-let reconnectAttempts = 0;
-const RECONNECT_BACKOFF_MS = [0, 2000, 5000, 10000];
-
-function getReconnectDelayMs() {
-    return RECONNECT_BACKOFF_MS[Math.min(reconnectAttempts, RECONNECT_BACKOFF_MS.length - 1)];
-}
-
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
+let sessionIdActive = null
+let unpairPromise
+let startPromise
+const paired = creds => Boolean(creds.registered || (creds.account && creds.me?.id))
 
 const pairingAttempts = new WeakMap()
 const PAIRING_CODE_TIMEOUT_MS = 180_000
@@ -200,11 +189,18 @@ export async function beginPairing({ phoneNumberE164NoPlus: phone }) {
   if (!socket) throw new Error("Socket not initialized")
 
   const previous = pairingAttempts.get(socket)
-  if (!socket.authState.creds.registered && previous?.expiresAt <= Date.now()) {
-    socket = await reloadWA({ force: true }, bindWAHandlers)
+  if (!paired(socket.authState.creds) && previous?.expiresAt <= Date.now()) {
+    socket = await ensureWASocket({ renew: socket })
   }
 
-  if (socket.authState.creds.registered) return { alreadyPaired: true, code: null }
+  if (paired(socket.authState.creds)) {
+    if (socket.getStatus() === "closed") {
+      throw Object.assign(new Error("Saved session is disconnected. Check /wa/status for the disconnect code."), {
+        statusCode: 409,
+      })
+    }
+    return { alreadyPaired: true, code: null }
+  }
 
   const existing = pairingAttempts.get(socket)
   if (existing) {
@@ -246,14 +242,6 @@ export async function beginPairing({ phoneNumberE164NoPlus: phone }) {
 }
 
 export function bindWAHandlers(sock) {
-    onSockEvent(sock, "creds.update", async () => {
-        try {
-            await saveCredsFn?.();
-        } catch (e) {
-            logger.warn({ err: safeJson(e) }, "Failed to save WA creds");
-        }
-    });
-
     onSockEvent(sock, "connection.update", async (update) => {
         if (sock !== getSocket()) return
         const { connection, lastDisconnect, qr } = update;
@@ -261,14 +249,16 @@ export function bindWAHandlers(sock) {
         if (connection === "close") {
             latestQR = null;
             lastDisconnectError = lastDisconnect?.error
+            logger.warn({ statusCode: lastDisconnectError?.output?.statusCode, initiatedBy: lastDisconnect?.initiatedBy }, "WhatsApp socket closed")
         } else if (qr) {
             latestQR = qr;
             connectionState = "qr";
         }
         if (connection) connectionState = connection;
         if (connection === "open") {
+            lastDisconnectError = undefined
             latestQR = null;
-            reconnectAttempts = 0;
+            pairingAttempts.delete(sock);
         }
 
         if (qr && connection !== "close") {
@@ -278,28 +268,6 @@ export function bindWAHandlers(sock) {
         if (connection) {
             logger.info({ connection }, "Connection state update");
             await postWebhook("connection.update", { connection });
-        }
-
-        if (connection === "close") {
-            const statusCode =
-                lastDisconnect?.error?.output?.statusCode ||
-                lastDisconnect?.error?.output?.payload?.statusCode
-
-            if (!sock?.authState?.creds?.registered) {
-                logger.warn({ statusCode }, "Closed during registration; not forcing reload")
-                return
-            }
-
-            const shouldReconnect =
-                statusCode !== DisconnectReason.loggedOut &&
-                statusCode !== DisconnectReason.badSession
-
-            if (shouldReconnect && sock === getSocket()) {
-                const delayMs = getReconnectDelayMs()
-                reconnectAttempts += 1
-                if (delayMs > 0) await sleep(delayMs)
-                if (sock === getSocket()) await reloadWA({ force: true }, bindWAHandlers)
-            }
         }
 
         if (connection === "open") {
@@ -402,19 +370,22 @@ export function bindWAHandlers(sock) {
     // onSockEvent(sock, "group-participants.update", async (u) => postWebhook("group-participants.update", u));
 }
 
-export async function startWA(
-  sessionId = process.env.WA_SESSION_ID || "main",
-  bindHandlersFn = bindWAHandlers
-) {
+async function startWA(sessionId = process.env.WA_SESSION_ID || "main") {
   sessionIdActive = sessionId
   const { state, saveCreds } = await useRedisAuthState(sessionId)
-  saveCredsFn = saveCreds
+  // A requested phone code sets a provisional me.id before the phone approves it.
+  if (state.creds.pairingCode && !paired(state.creds)) {
+    delete state.creds.me
+    delete state.creds.pairingCode
+  }
 
   const cachedKeys = makeCacheableSignalKeyStore(state.keys, logger)
 
   sock = makeWASocket({
-    printQRInTerminal: false,
-    // browser: Browsers.macOS("Desktop"),
+    autoConnect: false,
+    reconnect: ctx => ctx.statusCode === DisconnectReason.badSession
+      ? false
+      : defaultReconnectPolicy({ ...ctx, isLoggedIn: paired(state.creds) }),
     syncFullHistory: process.env.WA_SYNC_FULL_HISTORY !== "false",
     shouldSyncHistoryMessage: () => process.env.WA_HISTORY_SYNC_ENABLED !== "false",
     getMessage: key => getMessageContent(sessionId, key),
@@ -445,47 +416,42 @@ export async function startWA(
 
         return message;
     },
-    // version: [99963, 950125916, 0],
-    logger: pino({
-        level: 'silent' // Set 'fatal' for production
-    }),
-    auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, pino().child({
-            level: 'silent',
-            stream: 'store'
-        })),
-    }
+    logger: pino({ level: 'silent' }),
+    auth: { creds: state.creds, keys: cachedKeys }
   })
 
   latestQR = null
   connectionState = "idle"
   lastDisconnectError = undefined
-  if (typeof bindHandlersFn === "function") bindHandlersFn(sock)
+  onSockEvent(sock, "creds.update", () => {
+    saveCreds().catch(err => logger.error({ err: err.message }, "Failed to save WA credentials"))
+  })
+  bindWAHandlers(sock)
+  // connect() resolves at login. QR and pairing requests need the socket before then.
+  sock.connect().catch(err => logger.warn({ statusCode: err?.output?.statusCode }, "WA connection ended"))
 
   return sock
 }
 
-export async function reloadWA({ force = false } = {}, bindHandlersFn = bindWAHandlers) {
-  if (reloadPromise) return reloadPromise
-  if (!sessionIdActive) sessionIdActive = process.env.WA_SESSION_ID || "main"
-
-  logger.warn({ force }, "Reloading WA socket")
-
-  const previous = sock
-  if (previous) {
-    detachAllListeners(previous)
-    if (force) hardCloseSocket(previous)
-    latestQR = null
-    connectionState = "close"
-    lastDisconnectError = undefined
+export async function ensureWASocket({ renew } = {}) {
+  if (unpairPromise) await unpairPromise
+  if (startPromise) return startPromise
+  if (sock && renew !== sock) {
+    if (sock.getStatus() !== "closed" || paired(sock.authState.creds)) return sock
   }
-
-  reloadPromise = startWA(sessionIdActive, bindHandlersFn)
+  const previous = sock
+  startPromise = (async () => {
+    if (previous) {
+      detachAllListeners(previous)
+      await previous.destroy()
+      sock = null
+    }
+    return startWA()
+  })()
   try {
-    return await reloadPromise
+    return await startPromise
   } finally {
-    reloadPromise = undefined
+    startPromise = undefined
   }
 }
 
@@ -527,7 +493,7 @@ function assertSocketReady() {
         )
     }
 
-    if (!sock.authState?.creds?.registered) {
+    if (!paired(sock.authState.creds)) {
         throw new Error("WhatsApp session is not registered")
     }
 }
@@ -576,7 +542,7 @@ export async function sendText(to, text, options = {}) {
             {
                 jid,
                 connectionState,
-                registered: !!sock?.authState?.creds?.registered,
+                registered: paired(sock.authState.creds),
                 error: safeJson(error)
             },
             "Failed to send text message"
@@ -707,34 +673,29 @@ export async function fetchOlderHistory({ jid, count = 50, oldestMsgKey, oldestM
 }
 
 export async function unpairWA() {
-    if (!sock) throw new Error("Socket not initialized");
-
-    logger.warn("Unpairing / logging out WhatsApp session...");
-
+    if (unpairPromise) return unpairPromise
+    unpairPromise = (async () => {
+        if (startPromise) await startPromise
+        if (!sock) throw new Error("Socket not initialized")
+        const previous = sock
+        detachAllListeners(previous)
+        try {
+            await previous.logout()
+        } catch (error) {
+            logger.warn({ err: error.message }, "Logout failed (maybe already disconnected)")
+        }
+        await previous.destroy()
+        latestQR = null
+        connectionState = "close"
+        await deleteRedisSession(sessionIdActive)
+        sock = null
+        connectionState = "idle"
+        lastDisconnectError = undefined
+        return true
+    })()
     try {
-        // 1. Logout from WhatsApp
-        await sock.logout();
-    } catch (e) {
-        logger.warn({ err: e?.message }, "Logout failed (maybe already disconnected)");
+        return await unpairPromise
+    } finally {
+        unpairPromise = undefined
     }
-
-    try {
-        // 2. Close socket hard
-        hardCloseSocket(sock);
-    } catch (e) {
-        logger.warn({ err: e?.message }, "Hard close failed");
-    }
-
-    // 3. Clear local state
-    sock = null;
-    latestQR = null;
-    connectionState = "idle";
-    reconnectAttempts = 0;
-
-    // 4. Delete session from Redis
-    if (sessionIdActive) {
-        await deleteRedisSession(sessionIdActive);
-    }
-
-    return true;
 }
