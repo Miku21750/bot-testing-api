@@ -226,9 +226,8 @@ export async function beginPairing({ phoneNumberE164NoPlus: phone }) {
         new Error("Pairing socket closed. Retry /wa/pair.")
     }
 
-    const expiresAt = Date.now() + PAIRING_CODE_TIMEOUT_MS
     const code = await socket.requestPairingCode(phone)
-    attempt.expiresAt = expiresAt
+    attempt.expiresAt = Date.now() + PAIRING_CODE_TIMEOUT_MS
     return { alreadyPaired: false, code, pending: false }
   })
 
@@ -373,12 +372,6 @@ export function bindWAHandlers(sock) {
 async function startWA(sessionId = process.env.WA_SESSION_ID || "main") {
   sessionIdActive = sessionId
   const { state, saveCreds } = await useRedisAuthState(sessionId)
-  // A requested phone code sets a provisional me.id before the phone approves it.
-  if (state.creds.pairingCode && !paired(state.creds)) {
-    delete state.creds.me
-    delete state.creds.pairingCode
-  }
-
   const cachedKeys = makeCacheableSignalKeyStore(state.keys, logger)
 
   sock = makeWASocket({
@@ -394,28 +387,6 @@ async function startWA(sessionId = process.env.WA_SESSION_ID || "main") {
     pairingCodeTimeoutMs: PAIRING_CODE_TIMEOUT_MS,
     keepAliveIntervalMs: 10000,
     generateHighQualityLinkPreview: true,
-    patchMessageBeforeSending: (message) => {
-        const requiresPatch = !!(
-            message.buttonsMessage ||
-            message.templateMessage ||
-            message.listMessage
-        );
-        if (requiresPatch) {
-            message = {
-                viewOnceMessage: {
-                    message: {
-                        messageContextInfo: {
-                            deviceListMetadataVersion: 2,
-                            deviceListMetadata: {},
-                        },
-                        ...message,
-                    },
-                },
-            };
-        }
-
-        return message;
-    },
     logger: pino({ level: 'silent' }),
     auth: { creds: state.creds, keys: cachedKeys }
   })

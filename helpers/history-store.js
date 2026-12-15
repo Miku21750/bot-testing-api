@@ -13,8 +13,17 @@ function sessionPrefix(sessionId) {
   return `wa:${encodeKeyPart(sessionId)}:history`
 }
 
-function messageKey(sessionId, messageId) {
+function legacyMessageKey(sessionId, messageId) {
   return `${sessionPrefix(sessionId)}:message:${encodeKeyPart(messageId)}`
+}
+
+function messageMember(id, fromMe) {
+  return `v2:${fromMe ? "me" : "them"}:${encodeKeyPart(id)}`
+}
+
+function indexedKey(sessionId, jid, member) {
+  if (!/^v2:(me|them):/.test(member)) return legacyMessageKey(sessionId, member)
+  return `${sessionPrefix(sessionId)}:by-chat:${encodeKeyPart(jid)}:${member}`
 }
 
 function messageIndexKey(sessionId, jid) {
@@ -127,14 +136,15 @@ export async function persistMessages(sessionId, messages = []) {
   const operations = []
   for (const record of records) {
     const encoded = serialize(record)
-    operations.push(pipeline => pipeline.set(messageKey(sessionId, record.messageId), encoded))
-
+    const member = messageMember(record.messageId, record.fromMe)
     for (const jid of record.aliases) {
-      operations.push(pipeline => pipeline.zadd(
-        messageIndexKey(sessionId, jid),
-        record.timestamp,
-        record.messageId,
-      ))
+      const index = messageIndexKey(sessionId, jid)
+      operations.push(pipeline => {
+        pipeline.set(indexedKey(sessionId, jid, member), encoded)
+        pipeline.zadd(index, record.timestamp, member)
+        // Replace the pre-7.2 index entry when the same message syncs again.
+        pipeline.zrem(index, record.messageId)
+      })
     }
   }
 
@@ -167,16 +177,29 @@ export async function persistHistoryPayload(sessionId, { chats = [], contacts = 
   }
 }
 
-export async function getMessageContent(sessionId, key) {
-  if (!key?.id) return undefined
-  const raw = await getRedisClient().get(messageKey(sessionId, key.id))
-  return deserialize(raw)?.raw?.message || undefined
+function matchesChat(record, jid) {
+  return record?.raw?.key && uniqueJids(record.raw).includes(jid)
 }
 
-export async function getStoredMessage(sessionId, messageId) {
-  if (!messageId) return null
-  const raw = await getRedisClient().get(messageKey(sessionId, messageId))
-  return deserialize(raw)
+export async function getMessageContent(sessionId, key) {
+  if (!key?.id || !key.remoteJid || typeof key.fromMe !== "boolean") return undefined
+  const member = messageMember(key.id, key.fromMe)
+  const keys = [
+    indexedKey(sessionId, key.remoteJid, member),
+    legacyMessageKey(sessionId, key.id),
+  ]
+  for (const value of await getRedisClient().mget(...keys)) {
+    const record = deserialize(value)
+    if (!matchesChat(record, key.remoteJid)) continue
+    const stored = record.raw.key
+    if (stored.id !== key.id || record.fromMe !== key.fromMe) continue
+    if ((stored.fromMe ?? false) !== key.fromMe) continue
+    if (!key.fromMe && key.participant && key.remoteJid.endsWith("@g.us")) {
+      if (![stored.participant, stored.participantAlt].includes(key.participant)) continue
+    }
+    return record.raw.message
+  }
+  return undefined
 }
 
 export function normalizeHistoryJid(value) {
@@ -208,11 +231,11 @@ export async function listHistoryMessages(sessionId, jidValue, options = {}) {
   }
 
   const pipeline = redis.pipeline()
-  for (const id of ids) pipeline.get(messageKey(sessionId, id))
+  for (const id of ids) pipeline.get(indexedKey(sessionId, jid, id))
   const results = await pipeline.exec()
   const records = (results || [])
     .map(([error, value]) => error ? null : deserialize(value))
-    .filter(Boolean)
+    .filter(record => matchesChat(record, jid))
     .map(record => options.includeRaw === true ? record : { ...record, raw: undefined })
 
   const last = records.at(-1)
@@ -246,6 +269,8 @@ export async function buildAIContext(sessionId, jid, options = {}) {
 export async function getOldestStoredMessage(sessionId, jid) {
   const normalizedJid = normalizeHistoryJid(jid)
   const [messageId] = await getRedisClient().zrange(messageIndexKey(sessionId, normalizedJid), 0, 0)
-  return messageId ? getStoredMessage(sessionId, messageId) : null
+  if (!messageId) return null
+  const record = deserialize(await getRedisClient().get(indexedKey(sessionId, normalizedJid, messageId)))
+  return matchesChat(record, normalizedJid) ? record : null
 }
 

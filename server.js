@@ -57,8 +57,10 @@ app.post("/wa/pair", requireBearer, async (req, res) => {
     const result = await beginPairing({ phoneNumberE164NoPlus: phone })
     res.json({ ok: true, ...result })
   } catch (e) {
-    const upstreamStatus = e?.output?.statusCode
-    const status = e?.statusCode === 409 || upstreamStatus === 409 ? 409 : 500
+    // Baileys puts the WhatsApp IQ error code in Boom.data.
+    const upstreamStatus = typeof e?.data === "number" ? e.data : e?.output?.statusCode
+    const code = e?.message === "rate-overlimit" ? 429 : e?.statusCode ?? upstreamStatus
+    const status = [400, 409, 429].includes(code) ? code : 500
     res.status(status).json({ ok: false, error: e?.message, upstreamStatus })
   }
 })

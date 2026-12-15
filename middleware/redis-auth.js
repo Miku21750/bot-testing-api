@@ -36,6 +36,10 @@ redis.on("error", (err) => {
 const kCreds = (sid) => `wa:${sid}:creds`
 const kKey = (sid, type, id) => `wa:${sid}:keys:${type}:${id}`
 
+function scanPattern(prefix) {
+  return prefix.replace(/[\\*?\[\]]/g, "\\$&") + "*"
+}
+
 export async function useRedisAuthState(sessionId) {
     //loads creds
     const credsRaw = await redis.get(kCreds(sessionId))
@@ -43,6 +47,13 @@ export async function useRedisAuthState(sessionId) {
 
     //key adapter
     const keys = {
+        async *listIds(type) {
+            const prefix = kKey(sessionId, type, "")
+            const stream = redis.scanStream({ match: scanPattern(prefix), count: 500 })
+            for await (const batch of stream) {
+                for (const key of batch) yield key.slice(prefix.length)
+            }
+        },
         get: async (type, ids) => {
             const pipeline = redis.pipeline()
             for (const id of ids) pipeline.get(kKey(sessionId, type, id))
@@ -91,7 +102,7 @@ export async function useRedisAuthState(sessionId) {
 }
 
 export async function deleteRedisSession(sessionId) {
-  const pattern = `wa:${sessionId}:keys:*`
+  const pattern = scanPattern(`wa:${sessionId}:keys:`)
   let cursor = '0'
 
   do {
